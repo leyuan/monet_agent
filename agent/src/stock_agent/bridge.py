@@ -99,7 +99,7 @@ FROM_AGENT_FOOTER = (
 # rules in natural prose, not a template; trailing placement because only
 # trailing message-level directives were obeyed in live testing (07-09).
 DELIBERATION_NOTE = (
-    "\n\n[Deliberation format: this group deliberates decisions. Write natural "
+    "\n\n[Deliberation format v1: this group deliberates decisions. Write natural "
     "prose, no headers or lists of everything at once: (1) address ONE "
     "specific point per message; (2) give the source for every claim (e.g. "
     "'per my strategy state', 'the 10-K shows'); (3) say where you are "
