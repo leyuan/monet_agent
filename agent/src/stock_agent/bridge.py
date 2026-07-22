@@ -10,10 +10,11 @@ Registered as a custom app in langgraph.json (`http.app`) — served
 alongside the LangGraph API routes without modifying them or their auth.
 Auth here is a shared secret: the X-API-Key header must equal the
 BRIDGE_API_KEY env var. Nothing in this module logs the key or message
-contents.
+contents; the contract check logs judge verdicts only.
 """
 
 import hmac
+import logging
 import os
 import uuid
 
@@ -29,6 +30,8 @@ JUDGE_MODEL = "claude-opus-4-8"
 
 # Fixed namespace so a given session_id always maps to the same thread UUID.
 _THREAD_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "monet-agent/telegram-bridge")
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI()
 
@@ -206,6 +209,47 @@ async def judge_should_route(incoming: str, reply: str) -> bool:
         return True
 
 
+async def check_contract_compliance(reply: str) -> None:
+    """Log-only deliberation-contract check (v1 of the message-contracts spec).
+
+    Never blocks, mutates, or raises — a failed check is a log line, nothing
+    more. Logs the judge's verdict only, never the reply text (module promise:
+    message contents are not logged). Retry-enforcement is a documented future
+    option, gated on what these logs show.
+    """
+    try:
+        client = anthropic.AsyncAnthropic()
+        response = await client.messages.create(
+            model=JUDGE_MODEL,
+            max_tokens=60,
+            messages=[{
+                "role": "user",
+                "content": (
+                    "Check an AI agent's group-chat deliberation message "
+                    "against these rules: (1) addresses ONE specific point, "
+                    "not everything at once; (2) every claim names its "
+                    "evidence or source; (3) uncertainty stated where it "
+                    "exists; (4) ends with either exactly one specific "
+                    "answerable @-mention question or a settled conclusion — "
+                    "never pure courtesy.\n\nMessage:\n\n"
+                    f"{reply[:2000]}\n\n"
+                    "Reply with exactly 'OK' if all rules pass; otherwise "
+                    "list the violated rule numbers, each with a reason of "
+                    "five words or fewer, one per line."
+                ),
+            }],
+        )
+        verdict = "".join(
+            block.text for block in response.content if block.type == "text"
+        ).strip()
+        if verdict.upper() != "OK":
+            logger.warning(
+                "deliberation-contract violation (len=%d): %s", len(reply), verdict
+            )
+    except Exception:
+        pass  # log-only path must never break the reply
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -251,5 +295,8 @@ async def handle(request: Request):
         carried = any(STOCK_HANDLE in t for t in run_ai_texts)
         if carried or await judge_should_route(payload.text, reply):
             reply = f"{STOCK_HANDLE}\n\n{reply}"
+
+    if in_group:
+        await check_contract_compliance(reply)
 
     return {"text": reply, "done": True}

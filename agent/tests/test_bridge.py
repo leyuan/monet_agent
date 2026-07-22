@@ -15,6 +15,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from stock_agent import bridge
+# Direct import needed by unit tests of check_contract_compliance: autouse fixture
+# monkeypatches the module attribute, but direct imports bind at import time and
+# remain unaffected by the monkeypatch — while the function's __globals__ still
+# see the monkeypatched bridge.anthropic through the module dict.
+from stock_agent.bridge import check_contract_compliance
 
 API_KEY = "test-bridge-key"
 
@@ -98,6 +103,18 @@ def forbid_judge(monkeypatch):
         raise AssertionError("judge must not be called on a deterministic path")
 
     monkeypatch.setattr(bridge, "judge_should_route", no_judge)
+
+
+@pytest.fixture(autouse=True)
+def stub_contract_check(monkeypatch):
+    """Contract check is log-only and LLM-backed; never let tests hit the API."""
+    checked = []
+
+    async def fake_check(reply):
+        checked.append(reply)
+
+    monkeypatch.setattr(bridge, "check_contract_compliance", fake_check)
+    return checked
 
 
 def test_handle_happy_path_returns_full_reply(client, monkeypatch):
@@ -317,3 +334,80 @@ def test_dm_gets_no_deliberation_note(client, monkeypatch):
 
     client.post("/handle", json=make_body(), headers={"X-API-Key": API_KEY})
     assert "[Deliberation format:" not in calls[0]
+
+
+# ── Deliberation-contract compliance check (log-only, LLM judge) ──────────────
+
+
+def test_group_reply_runs_contract_check(client, monkeypatch, stub_contract_check):
+    stub_pipeline(monkeypatch, "noted")
+
+    body = make_body(chat={"kind": "group", "title": "trading floor"})
+    client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    assert stub_contract_check == ["noted"]
+
+
+def test_dm_reply_skips_contract_check(client, monkeypatch, stub_contract_check):
+    stub_pipeline(monkeypatch, "noted")
+
+    client.post("/handle", json=make_body(), headers={"X-API-Key": API_KEY})
+    assert stub_contract_check == []
+
+
+def test_contract_check_logs_verdict_not_reply(monkeypatch, caplog):
+    class FakeBlock:
+        type = "text"
+        text = "2: momentum claim unsourced"
+
+    class FakeMessages:
+        async def create(self, **kwargs):
+            class R:
+                content = [FakeBlock()]
+            return R()
+
+    class FakeClient:
+        messages = FakeMessages()
+
+    class FakeAnthropicModule:
+        def AsyncAnthropic(self):
+            return FakeClient()
+
+    monkeypatch.setattr(bridge, "anthropic", FakeAnthropicModule())
+    with caplog.at_level("WARNING"):
+        asyncio.run(check_contract_compliance("secret reply text"))
+    assert "2: momentum claim unsourced" in caplog.text
+    # Module promise: message contents are never logged.
+    assert "secret reply text" not in caplog.text
+
+
+def test_contract_check_ok_verdict_logs_nothing(monkeypatch, caplog):
+    class FakeBlock:
+        type = "text"
+        text = "OK"
+
+    class FakeMessages:
+        async def create(self, **kwargs):
+            class R:
+                content = [FakeBlock()]
+            return R()
+
+    class FakeClient:
+        messages = FakeMessages()
+
+    class FakeAnthropicModule:
+        def AsyncAnthropic(self):
+            return FakeClient()
+
+    monkeypatch.setattr(bridge, "anthropic", FakeAnthropicModule())
+    with caplog.at_level("WARNING"):
+        asyncio.run(check_contract_compliance("fine message"))
+    assert caplog.text == ""
+
+
+def test_contract_check_error_is_swallowed(monkeypatch):
+    class BrokenAnthropicModule:
+        def AsyncAnthropic(self):
+            raise RuntimeError("no api available")
+
+    monkeypatch.setattr(bridge, "anthropic", BrokenAnthropicModule())
+    asyncio.run(check_contract_compliance("reply"))  # must not raise
