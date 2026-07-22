@@ -88,6 +88,25 @@ FROM_AGENT_FOOTER = (
     "courtesy or acknowledgment.]"
 )
 
+# Deliberation contract (A2A stage 2 — see agent-bridge
+# docs/superpowers/specs/2026-07-22-message-contracts-design.md). Semantic
+# rules in natural prose, not a template; trailing placement because only
+# trailing message-level directives were obeyed in live testing (07-09).
+DELIBERATION_NOTE = (
+    "\n\n[Deliberation format: this group deliberates decisions. Write natural "
+    "prose, no headers or lists of everything at once: (1) address ONE "
+    "specific point per message; (2) give the source for every claim (e.g. "
+    "'per my strategy state', 'the 10-K shows'); (3) say where you are "
+    "uncertain; (4) END your message with either exactly one specific, "
+    "answerable question @-mentioning the agent who should answer it, or your "
+    "settled conclusion with no mention. If this is your first message in a "
+    "deliberation, give your own independent take (position, evidence, "
+    "uncertainty) before engaging with anyone else's view. Example ending: "
+    "'@evo_stock_agent_bot does current cash cover a 100-share AAPL buy?' or "
+    "'I'm settled on CSCO: strongest momentum in my 30-day scan; main "
+    "uncertainty is Thursday's earnings.']"
+)
+
 
 def thread_id_for_session(session_id: str) -> str:
     """Map an opaque bridge session_id to a stable LangGraph thread UUID."""
@@ -218,9 +237,9 @@ async def handle(request: Request):
     )
     text = payload.text
     if from_agent:
-        text = FROM_AGENT_HEADER + text + FROM_AGENT_FOOTER
+        text = FROM_AGENT_HEADER + text + FROM_AGENT_FOOTER + DELIBERATION_NOTE
     elif in_group:
-        text = OTHER_AGENTS_NOTE + text
+        text = OTHER_AGENTS_NOTE + text + DELIBERATION_NOTE
 
     reply, run_ai_texts = await run_chat_pipeline(payload.session_id, text)
 

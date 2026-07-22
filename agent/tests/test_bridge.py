@@ -126,7 +126,9 @@ def test_handle_group_chat_prepends_other_agents_note(client, monkeypatch):
     assert response.status_code == 200
     assert len(calls) == 1
     assert "@evo_stock_agent_bot" in calls[0]
-    assert calls[0].endswith("hello")  # raw text preserved after the note
+    # raw text preserved and trailing directive appended for group messages
+    assert "hello" in calls[0]
+    assert calls[0].index("hello") < calls[0].index("[Deliberation format:")
 
 
 def test_handle_group_message_from_agent_gets_answering_note(client, monkeypatch):
@@ -284,3 +286,34 @@ def test_extract_reply_picks_last_ai_message():
         ]
     }
     assert bridge.extract_reply(state) == "final answer"
+
+
+def test_group_agent_message_gets_deliberation_note_last(client, monkeypatch):
+    calls = []
+    stub_pipeline(monkeypatch, "@evo_stock_agent_bot noted", calls=calls)
+    forbid_judge(monkeypatch)
+
+    client.post("/handle", json=agent_body(), headers={"X-API-Key": API_KEY})
+    sent = calls[0]
+    # Contract directive is trailing: after the text AND after the routing footer.
+    assert "[Deliberation format:" in sent
+    assert sent.index("hello") < sent.index("[Reply routing:") < sent.index("[Deliberation format:")
+
+
+def test_group_human_message_gets_deliberation_note_last(client, monkeypatch):
+    calls = []
+    stub_pipeline(monkeypatch, "noted", calls=calls)
+
+    body = make_body(chat={"kind": "group", "title": "trading floor"})
+    client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    sent = calls[0]
+    assert "[Deliberation format:" in sent
+    assert sent.index("hello") < sent.index("[Deliberation format:")
+
+
+def test_dm_gets_no_deliberation_note(client, monkeypatch):
+    calls = []
+    stub_pipeline(monkeypatch, "noted", calls=calls)
+
+    client.post("/handle", json=make_body(), headers={"X-API-Key": API_KEY})
+    assert "[Deliberation format:" not in calls[0]
