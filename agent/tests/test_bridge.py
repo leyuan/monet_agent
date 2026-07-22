@@ -411,3 +411,56 @@ def test_contract_check_error_is_swallowed(monkeypatch):
 
     monkeypatch.setattr(bridge, "anthropic", BrokenAnthropicModule())
     asyncio.run(check_contract_compliance("reply"))  # must not raise
+
+
+def test_contract_check_prompt_keeps_ending_of_long_reply(monkeypatch):
+    captured = {}
+
+    class FakeBlock:
+        type = "text"
+        text = "OK"
+
+    class FakeMessages:
+        async def create(self, **kwargs):
+            captured["content"] = kwargs["messages"][0]["content"]
+            class R:
+                content = [FakeBlock()]
+            return R()
+
+    class FakeClient:
+        messages = FakeMessages()
+
+    class FakeAnthropicModule:
+        def AsyncAnthropic(self):
+            return FakeClient()
+
+    monkeypatch.setattr(bridge, "anthropic", FakeAnthropicModule())
+    ending = "@handle final question?"
+    reply = ("x" * 2500) + ending
+    asyncio.run(check_contract_compliance(reply))
+    # A naive reply[:2000] truncation would cut this ending — rule 4 is an
+    # ending check, so the judge must still see it.
+    assert ending in captured["content"]
+
+
+def test_contract_check_respects_judge_timeout(monkeypatch, caplog):
+    monkeypatch.setattr(bridge, "CONTRACT_JUDGE_TIMEOUT_S", 0.01)
+
+    class FakeMessages:
+        async def create(self, **kwargs):
+            await asyncio.sleep(0.1)
+            class R:
+                content = []
+            return R()
+
+    class FakeClient:
+        messages = FakeMessages()
+
+    class FakeAnthropicModule:
+        def AsyncAnthropic(self):
+            return FakeClient()
+
+    monkeypatch.setattr(bridge, "anthropic", FakeAnthropicModule())
+    with caplog.at_level("WARNING"):
+        asyncio.run(check_contract_compliance("reply"))  # must not raise
+    assert caplog.text == ""

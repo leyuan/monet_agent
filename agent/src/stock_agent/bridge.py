@@ -13,6 +13,7 @@ BRIDGE_API_KEY env var. Nothing in this module logs the key or message
 contents; the contract check logs judge verdicts only.
 """
 
+import asyncio
 import hmac
 import logging
 import os
@@ -27,6 +28,8 @@ from pydantic import BaseModel, ValidationError
 ASSISTANT_ID = "monet_agent"
 STOCK_HANDLE = "@evo_stock_agent_bot"
 JUDGE_MODEL = "claude-opus-4-8"
+# Bound on the awaited judge call so a hung judge can't stall the reply path.
+CONTRACT_JUDGE_TIMEOUT_S = 10
 
 # Fixed namespace so a given session_id always maps to the same thread UUID.
 _THREAD_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "monet-agent/telegram-bridge")
@@ -218,31 +221,39 @@ async def check_contract_compliance(reply: str) -> None:
     option, gated on what these logs show.
     """
     try:
+        excerpt = (
+            reply if len(reply) <= 2000
+            else reply[:1200] + "\n[...middle omitted...]\n" + reply[-800:]
+        )
         client = anthropic.AsyncAnthropic()
-        response = await client.messages.create(
-            model=JUDGE_MODEL,
-            max_tokens=60,
-            messages=[{
-                "role": "user",
-                "content": (
-                    "Check an AI agent's group-chat deliberation message "
-                    "against these rules: (1) addresses ONE specific point, "
-                    "not everything at once; (2) every claim names its "
-                    "evidence or source; (3) uncertainty stated where it "
-                    "exists; (4) ends with either exactly one specific "
-                    "answerable @-mention question or a settled conclusion — "
-                    "never pure courtesy.\n\nMessage:\n\n"
-                    f"{reply[:2000]}\n\n"
-                    "Reply with exactly 'OK' if all rules pass; otherwise "
-                    "list the violated rule numbers, each with a reason of "
-                    "five words or fewer, one per line."
-                ),
-            }],
+        # Bound the judge call so a hung judge can't stall the reply path.
+        response = await asyncio.wait_for(
+            client.messages.create(
+                model=JUDGE_MODEL,
+                max_tokens=60,
+                messages=[{
+                    "role": "user",
+                    "content": (
+                        "Check an AI agent's group-chat deliberation message "
+                        "against these rules: (1) addresses ONE specific point, "
+                        "not everything at once; (2) every claim names its "
+                        "evidence or source; (3) uncertainty stated where it "
+                        "exists; (4) ends with either exactly one specific "
+                        "answerable @-mention question or a settled conclusion — "
+                        "never pure courtesy.\n\nMessage:\n\n"
+                        f"{excerpt}\n\n"
+                        "Reply with exactly 'OK' if all rules pass; otherwise "
+                        "list the violated rule numbers, each with a reason of "
+                        "five words or fewer, one per line."
+                    ),
+                }],
+            ),
+            timeout=CONTRACT_JUDGE_TIMEOUT_S,
         )
         verdict = "".join(
             block.text for block in response.content if block.type == "text"
         ).strip()
-        if verdict.upper() != "OK":
+        if verdict.rstrip(".").upper() != "OK":
             logger.warning(
                 "deliberation-contract violation (len=%d): %s", len(reply), verdict
             )
