@@ -17,6 +17,7 @@ import asyncio
 import hmac
 import logging
 import os
+import re
 import uuid
 
 import anthropic
@@ -112,6 +113,33 @@ DELIBERATION_NOTE = (
     "'I'm settled on CSCO: strongest momentum in my 30-day scan; main "
     "uncertainty is Thursday's earnings.']"
 )
+
+# Explicit deliberation trigger (agent-bridge
+# docs/superpowers/specs/2026-07-23-deliberation-trigger-design.md): a human
+# group message enters deliberation mode only when its first word is a
+# trigger (case-insensitive, optional colon), stripped before the agent sees
+# the text. Everything else gets CASUAL_NOTE — trailing placement, same live
+# finding as the directives above — so a casual question gets a direct answer
+# instead of spawning a bot-to-bot debate. A future conversation shape (e.g.
+# consultation) is one new TRIGGER_NOTES entry.
+DELIBERATION_TRIGGER = "debate"
+TRIGGER_NOTES = {DELIBERATION_TRIGGER: DELIBERATION_NOTE}
+_TRIGGER_RE = re.compile(
+    rf"^\s*({'|'.join(TRIGGER_NOTES)})\b:?\s*", re.IGNORECASE
+)
+
+CASUAL_NOTE = (
+    "\n\n[Group chat: answer the user directly. Do not @-mention other "
+    "agents unless the user explicitly asks you to bring them in.]"
+)
+
+
+def match_trigger(text: str) -> tuple[str, str] | None:
+    """(directive note, text with the trigger prefix stripped), or None."""
+    m = _TRIGGER_RE.match(text)
+    if not m:
+        return None
+    return TRIGGER_NOTES[m.group(1).lower()], text[m.end():]
 
 
 def thread_id_for_session(session_id: str) -> str:
@@ -291,10 +319,17 @@ async def handle(request: Request):
         in_group and payload.sender is not None and payload.sender.kind == "agent"
     )
     text = payload.text
+    deliberating = from_agent
     if from_agent:
         text = FROM_AGENT_HEADER + text + FROM_AGENT_FOOTER + DELIBERATION_NOTE
     elif in_group:
-        text = OTHER_AGENTS_NOTE + text + DELIBERATION_NOTE
+        triggered = match_trigger(text)
+        if triggered:
+            note, seed = triggered
+            text = OTHER_AGENTS_NOTE + seed + note
+            deliberating = True
+        else:
+            text = OTHER_AGENTS_NOTE + text + CASUAL_NOTE
 
     reply, run_ai_texts = await run_chat_pipeline(payload.session_id, text)
 
@@ -307,7 +342,7 @@ async def handle(request: Request):
         if carried or await judge_should_route(payload.text, reply):
             reply = f"{STOCK_HANDLE}\n\n{reply}"
 
-    if in_group:
+    if deliberating:
         await check_contract_compliance(reply)
 
     return {"text": reply, "done": True}

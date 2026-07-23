@@ -145,7 +145,7 @@ def test_handle_group_chat_prepends_other_agents_note(client, monkeypatch):
     assert "@evo_stock_agent_bot" in calls[0]
     # raw text preserved and trailing directive appended for group messages
     assert "hello" in calls[0]
-    assert calls[0].index("hello") < calls[0].index("[Deliberation format v1:")
+    assert calls[0].index("hello") < calls[0].index("[Group chat:")
 
 
 def test_handle_group_message_from_agent_gets_answering_note(client, monkeypatch):
@@ -317,15 +317,46 @@ def test_group_agent_message_gets_deliberation_note_last(client, monkeypatch):
     assert sent.index("hello") < sent.index("[Reply routing:") < sent.index("[Deliberation format v1:")
 
 
-def test_group_human_message_gets_deliberation_note_last(client, monkeypatch):
+def test_group_human_debate_prefix_gets_deliberation_note_last(client, monkeypatch):
+    calls = []
+    stub_pipeline(monkeypatch, "noted", calls=calls)
+
+    body = make_body(
+        chat={"kind": "group", "title": "trading floor"},
+        text="debate: should we buy MU?",
+    )
+    client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    sent = calls[0]
+    assert "[Deliberation format v1:" in sent
+    assert "should we buy MU?" in sent
+    # Prefix stripped: "debate" appears nowhere before the directive.
+    assert "debate" not in sent[: sent.index("[Deliberation format v1:")].lower()
+
+
+def test_group_human_message_without_trigger_gets_casual_note(client, monkeypatch):
     calls = []
     stub_pipeline(monkeypatch, "noted", calls=calls)
 
     body = make_body(chat={"kind": "group", "title": "trading floor"})
     client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
     sent = calls[0]
-    assert "[Deliberation format v1:" in sent
-    assert sent.index("hello") < sent.index("[Deliberation format v1:")
+    assert "[Deliberation format v1:" not in sent
+    assert "[Group chat: answer the user directly" in sent
+    assert sent.index("hello") < sent.index("[Group chat:")
+
+
+def test_debate_mid_sentence_does_not_trigger(client, monkeypatch):
+    calls = []
+    stub_pipeline(monkeypatch, "noted", calls=calls)
+
+    body = make_body(
+        chat={"kind": "group", "title": "trading floor"},
+        text="what was the debate yesterday?",
+    )
+    client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    sent = calls[0]
+    assert "[Deliberation format v1:" not in sent
+    assert "what was the debate yesterday?" in sent
 
 
 def test_dm_gets_no_deliberation_note(client, monkeypatch):
@@ -334,6 +365,7 @@ def test_dm_gets_no_deliberation_note(client, monkeypatch):
 
     client.post("/handle", json=make_body(), headers={"X-API-Key": API_KEY})
     assert "[Deliberation format v1:" not in calls[0]
+    assert "[Group chat:" not in calls[0]
 
 
 # ── Deliberation-contract compliance check (log-only, LLM judge) ──────────────
@@ -342,9 +374,28 @@ def test_dm_gets_no_deliberation_note(client, monkeypatch):
 def test_group_reply_runs_contract_check(client, monkeypatch, stub_contract_check):
     stub_pipeline(monkeypatch, "noted")
 
-    body = make_body(chat={"kind": "group", "title": "trading floor"})
+    body = make_body(
+        chat={"kind": "group", "title": "trading floor"},
+        text="debate: should we buy MU?",
+    )
     client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
     assert stub_contract_check == ["noted"]
+
+
+def test_casual_group_reply_skips_contract_check(client, monkeypatch, stub_contract_check):
+    stub_pipeline(monkeypatch, "noted")
+
+    body = make_body(chat={"kind": "group", "title": "trading floor"})
+    client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    assert stub_contract_check == []
+
+
+def test_agent_group_reply_runs_contract_check(client, monkeypatch, stub_contract_check):
+    stub_pipeline(monkeypatch, "@evo_stock_agent_bot noted")
+    forbid_judge(monkeypatch)
+
+    client.post("/handle", json=agent_body(), headers={"X-API-Key": API_KEY})
+    assert stub_contract_check == ["@evo_stock_agent_bot noted"]
 
 
 def test_dm_reply_skips_contract_check(client, monkeypatch, stub_contract_check):
@@ -464,3 +515,30 @@ def test_contract_check_respects_judge_timeout(monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         asyncio.run(check_contract_compliance("reply"))  # must not raise
     assert caplog.text == ""
+
+
+# ── Deliberation trigger (explicit human seed) ────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_seed"),
+    [
+        ("debate: should we buy MU?", "should we buy MU?"),
+        ("Debate should we buy MU?", "should we buy MU?"),
+        ("DEBATE: buy?", "buy?"),
+        ("  debate:buy?", "buy?"),
+        ("debate", ""),
+    ],
+)
+def test_match_trigger_strips_prefix(text, expected_seed):
+    note, seed = bridge.match_trigger(text)
+    assert note is bridge.DELIBERATION_NOTE
+    assert seed == expected_seed
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["the debate yesterday", "debates are fun", "debated it already", "hello"],
+)
+def test_match_trigger_ignores_non_prefix(text):
+    assert bridge.match_trigger(text) is None
