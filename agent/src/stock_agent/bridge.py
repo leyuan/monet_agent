@@ -15,6 +15,7 @@ contents; the contract check logs judge verdicts only.
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import re
@@ -31,6 +32,15 @@ STOCK_HANDLE = "@evo_stock_agent_bot"
 JUDGE_MODEL = "claude-opus-4-8"
 # Bound on the awaited judge call so a hung judge can't stall the reply path.
 CONTRACT_JUDGE_TIMEOUT_S = 10
+
+# Stage-4 termination brief (agent-bridge docs/superpowers/specs/
+# 2026-07-30-decision-brief-design.md). Names are plain text on purpose: an
+# @handle inside a posted brief would pass the bridge's mention gate and start
+# another round.
+SELF_NAME = "monet"
+OTHER_AGENT_NAME = "stock-agent"
+DEBATE_LOG_CAP = 12
+DISSENT_CAP = 300
 
 # Fixed namespace so a given session_id always maps to the same thread UUID.
 _THREAD_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "monet-agent/telegram-bridge")
@@ -346,3 +356,92 @@ async def handle(request: Request):
         await check_contract_compliance(reply)
 
     return {"text": reply, "done": True}
+
+
+# Per-session debate log, newest last. In-memory and lost on restart — the same
+# tradeoff the bridge's guard counters accept; a lost log just means no brief.
+# Mentions alternate in a two-bot debate, so this agent's own view is
+# effectively the full two-sided transcript.
+_DEBATE_LOG: dict[str, list[tuple[str, str]]] = {}
+
+
+def log_debate_message(session_id: str, speaker: str, text: str) -> None:
+    entries = _DEBATE_LOG.setdefault(session_id, [])
+    entries.append((speaker, text))
+    del entries[:-DEBATE_LOG_CAP]
+
+
+def last_from_speaker(session_id: str, speaker: str) -> str | None:
+    for logged_speaker, text in reversed(_DEBATE_LOG.get(session_id, [])):
+        if logged_speaker == speaker:
+            return text
+    return None
+
+
+def debate_transcript(session_id: str) -> tuple[str, int]:
+    entries = _DEBATE_LOG.get(session_id, [])
+    return "\n\n".join(f"{s}: {t}" for s, t in entries), len(entries)
+
+
+def clear_debate_log(session_id: str) -> None:
+    _DEBATE_LOG.pop(session_id, None)
+
+
+def parse_brief_json(raw: str) -> dict | None:
+    """Validate the brief-writer's JSON. None means 'unusable — post the reply'."""
+    try:
+        data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+    except ValueError:  # covers JSONDecodeError and a missing brace
+        return None
+    if not isinstance(data, dict):
+        return None
+    question, result, why = data.get("question"), data.get("result"), data.get("why")
+    if not isinstance(question, str) or not question.strip():
+        return None
+    if not isinstance(result, str) or not result.strip():
+        return None
+    if not isinstance(why, list) or not why:
+        return None
+    if not all(isinstance(w, str) and w.strip() for w in why):
+        return None
+    if data.get("confidence") not in ("low", "medium", "high"):
+        return None
+    approval = data.get("approval")
+    if approval is not None and not isinstance(approval, str):
+        return None
+    return {
+        "question": question.strip(),
+        "result": result.strip(),
+        "why": [w.strip() for w in why],
+        "confidence": data["confidence"],
+        "approval": approval.strip() if isinstance(approval, str) and approval.strip() else None,
+    }
+
+
+def format_brief(data: dict, message_count: int, dissent: str) -> str:
+    """Render the brief. The dissent is a literal copy — never model-rewritten."""
+    quote = " ".join(dissent.split())
+    if len(quote) > DISSENT_CAP:
+        quote = quote[:DISSENT_CAP].rstrip() + "…"
+    lines = [
+        f"DEBATE — {data['question']}",
+        f"{SELF_NAME} vs {OTHER_AGENT_NAME} · {message_count} messages"
+        f" · confidence: {data['confidence']}",
+        "",
+        "RESULT",
+        data["result"],
+        "",
+        "WHY",
+    ]
+    lines += [f"{i}. {reason}" for i, reason in enumerate(data["why"], 1)]
+    lines += ["", f"DISSENT — {OTHER_AGENT_NAME}, its own words", f'"{quote}"']
+    if data["approval"]:
+        lines += [
+            "",
+            "── NEEDS YOUR APPROVAL ──",
+            f"Change: {data['approval']}",
+            "Reply approve / no / or say what to change.",
+            "Nothing happens until you do.",
+        ]
+    lines += ["", "brief v1"]
+    return "\n".join(lines)

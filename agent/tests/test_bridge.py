@@ -542,3 +542,168 @@ def test_match_trigger_strips_prefix(text, expected_seed):
 )
 def test_match_trigger_ignores_non_prefix(text):
     assert bridge.match_trigger(text) is None
+
+
+# ---- debate log ----
+
+def test_debate_log_keeps_messages_in_order(monkeypatch):
+    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
+    bridge.log_debate_message("s1", "human", "debate: trim NVDA?")
+    bridge.log_debate_message("s1", "monet", "I think yes")
+    transcript, count = bridge.debate_transcript("s1")
+    assert count == 2
+    assert transcript == "human: debate: trim NVDA?\n\nmonet: I think yes"
+
+
+def test_debate_log_caps_at_twelve_keeping_newest(monkeypatch):
+    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
+    for i in range(15):
+        bridge.log_debate_message("s1", "monet", f"msg{i}")
+    transcript, count = bridge.debate_transcript("s1")
+    assert count == 12
+    assert "msg2" not in transcript  # oldest three dropped
+    assert "msg14" in transcript
+
+
+def test_debate_log_is_per_session(monkeypatch):
+    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
+    bridge.log_debate_message("s1", "stock-agent", "a")
+    bridge.log_debate_message("s2", "stock-agent", "b")
+    assert bridge.last_from_speaker("s1", "stock-agent") == "a"
+    assert bridge.last_from_speaker("s2", "stock-agent") == "b"
+
+
+def test_last_from_speaker_finds_most_recent_and_skips_others(monkeypatch):
+    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
+    bridge.log_debate_message("s1", "stock-agent", "first objection")
+    bridge.log_debate_message("s1", "monet", "my answer")
+    bridge.log_debate_message("s1", "stock-agent", "second objection")
+    bridge.log_debate_message("s1", "monet", "my closing")
+    assert bridge.last_from_speaker("s1", "stock-agent") == "second objection"
+
+
+def test_last_from_speaker_returns_none_when_absent(monkeypatch):
+    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
+    bridge.log_debate_message("s1", "human", "hi")
+    assert bridge.last_from_speaker("s1", "stock-agent") is None
+    assert bridge.last_from_speaker("unknown-session", "stock-agent") is None
+
+
+def test_clear_debate_log_removes_only_that_session(monkeypatch):
+    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
+    bridge.log_debate_message("s1", "monet", "a")
+    bridge.log_debate_message("s2", "monet", "b")
+    bridge.clear_debate_log("s1")
+    assert bridge.debate_transcript("s1") == ("", 0)
+    assert bridge.debate_transcript("s2")[1] == 1
+
+
+# ---- brief JSON parsing ----
+
+GOOD_BRIEF_JSON = """
+{"question": "is the 15% cap still right?",
+ "result": "Raise the cap to 20%, mega-cap only.",
+ "why": ["Cap was set for small-cap vol.", "It forced 3 losing trims."],
+ "confidence": "medium",
+ "approval": "single-name cap 15% -> 20%, mega-cap only"}
+"""
+
+
+def test_parse_brief_json_accepts_a_good_payload():
+    data = bridge.parse_brief_json(GOOD_BRIEF_JSON)
+    assert data["question"] == "is the 15% cap still right?"
+    assert data["why"] == ["Cap was set for small-cap vol.", "It forced 3 losing trims."]
+    assert data["confidence"] == "medium"
+    assert data["approval"] == "single-name cap 15% -> 20%, mega-cap only"
+
+
+def test_parse_brief_json_tolerates_prose_and_fences_around_the_object():
+    raw = 'Here you go:\n```json\n' + GOOD_BRIEF_JSON + '\n```\nHope that helps!'
+    assert bridge.parse_brief_json(raw)["confidence"] == "medium"
+
+
+def test_parse_brief_json_treats_null_approval_as_informational():
+    raw = GOOD_BRIEF_JSON.replace(
+        '"approval": "single-name cap 15% -> 20%, mega-cap only"', '"approval": null'
+    )
+    assert bridge.parse_brief_json(raw)["approval"] is None
+
+
+def test_parse_brief_json_rejects_empty_approval_string():
+    raw = GOOD_BRIEF_JSON.replace(
+        '"approval": "single-name cap 15% -> 20%, mega-cap only"', '"approval": "  "'
+    )
+    assert bridge.parse_brief_json(raw)["approval"] is None
+
+
+@pytest.mark.parametrize("raw", [
+    "not json at all",
+    "",
+    '{"question": "q", "result": "r", "why": [], "confidence": "medium"}',       # empty why
+    '{"question": "q", "result": "r", "why": "not a list", "confidence": "low"}',
+    '{"question": "q", "result": "r", "why": ["a"], "confidence": "certain"}',   # bad enum
+    '{"result": "r", "why": ["a"], "confidence": "low"}',                        # no question
+    '{"question": "  ", "result": "r", "why": ["a"], "confidence": "low"}',      # blank question
+    '["a", "list"]',
+])
+def test_parse_brief_json_rejects_unusable_payloads(raw):
+    assert bridge.parse_brief_json(raw) is None
+
+
+# ---- brief rendering ----
+
+def test_format_brief_renders_every_section_with_approval():
+    data = bridge.parse_brief_json(GOOD_BRIEF_JSON)
+    text = bridge.format_brief(data, 6, "Concentration risk is not vol risk.")
+    assert text == (
+        "DEBATE — is the 15% cap still right?\n"
+        "monet vs stock-agent · 6 messages · confidence: medium\n"
+        "\n"
+        "RESULT\n"
+        "Raise the cap to 20%, mega-cap only.\n"
+        "\n"
+        "WHY\n"
+        "1. Cap was set for small-cap vol.\n"
+        "2. It forced 3 losing trims.\n"
+        "\n"
+        "DISSENT — stock-agent, its own words\n"
+        '"Concentration risk is not vol risk."\n'
+        "\n"
+        "── NEEDS YOUR APPROVAL ──\n"
+        "Change: single-name cap 15% -> 20%, mega-cap only\n"
+        "Reply approve / no / or say what to change.\n"
+        "Nothing happens until you do.\n"
+        "\n"
+        "brief v1"
+    )
+
+
+def test_format_brief_omits_approval_block_when_informational():
+    data = bridge.parse_brief_json(
+        GOOD_BRIEF_JSON.replace(
+            '"approval": "single-name cap 15% -> 20%, mega-cap only"', '"approval": null'
+        )
+    )
+    text = bridge.format_brief(data, 4, "some objection")
+    assert "NEEDS YOUR APPROVAL" not in text
+    assert text.endswith('"some objection"\n\nbrief v1')
+
+
+def test_format_brief_quotes_dissent_verbatim_never_paraphrased():
+    data = bridge.parse_brief_json(GOOD_BRIEF_JSON)
+    dissent = "One earnings gap takes 20% of the book regardless of market cap."
+    assert f'"{dissent}"' in bridge.format_brief(data, 5, dissent)
+
+
+def test_format_brief_collapses_newlines_in_the_dissent_quote():
+    data = bridge.parse_brief_json(GOOD_BRIEF_JSON)
+    text = bridge.format_brief(data, 5, "first line\n\nsecond   line")
+    assert '"first line second line"' in text
+
+
+def test_format_brief_truncates_an_overlong_dissent():
+    data = bridge.parse_brief_json(GOOD_BRIEF_JSON)
+    text = bridge.format_brief(data, 5, "x" * 400)
+    assert "…" in text
+    quoted = text.split("its own words\n")[1].split("\n")[0]
+    assert len(quoted) <= bridge.DISSENT_CAP + 3  # two quote marks + ellipsis
