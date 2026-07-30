@@ -20,6 +20,7 @@ from stock_agent import bridge
 # remain unaffected by the monkeypatch — while the function's __globals__ still
 # see the monkeypatched bridge.anthropic through the module dict.
 from stock_agent.bridge import check_contract_compliance
+from stock_agent.bridge import write_brief
 
 API_KEY = "test-bridge-key"
 
@@ -115,6 +116,35 @@ def stub_contract_check(monkeypatch):
 
     monkeypatch.setattr(bridge, "check_contract_compliance", fake_check)
     return checked
+
+
+@pytest.fixture(autouse=True)
+def stub_write_brief(monkeypatch):
+    """write_brief is LLM-backed; never let /handle tests hit the API.
+
+    Default return is None (plain reply, no brief) so a test that doesn't
+    care about the brief path gets the same behavior as before this feature
+    existed. Tests that need a brief to actually fire (or the unit tests that
+    import write_brief directly and exercise its real body) override this
+    with their own monkeypatch.setattr, which replaces this one.
+    """
+    calls = []
+
+    async def fake_write_brief(session_id, dissent):
+        calls.append((session_id, dissent))
+        return None
+
+    monkeypatch.setattr(bridge, "write_brief", fake_write_brief)
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def reset_debate_log(monkeypatch):
+    """_DEBATE_LOG is a module global that handle() writes to on every group
+    message; reset it before every test so a stale entry from one test can't
+    leak a dissent into another (the exact false-positive the third brief
+    guard condition exists to block)."""
+    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
 
 
 def test_handle_happy_path_returns_full_reply(client, monkeypatch):
@@ -547,7 +577,6 @@ def test_match_trigger_ignores_non_prefix(text):
 # ---- debate log ----
 
 def test_debate_log_keeps_messages_in_order(monkeypatch):
-    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
     bridge.log_debate_message("s1", "human", "debate: trim NVDA?")
     bridge.log_debate_message("s1", "monet", "I think yes")
     transcript, count = bridge.debate_transcript("s1")
@@ -556,7 +585,6 @@ def test_debate_log_keeps_messages_in_order(monkeypatch):
 
 
 def test_debate_log_caps_at_twelve_keeping_newest(monkeypatch):
-    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
     for i in range(15):
         bridge.log_debate_message("s1", "monet", f"msg{i}")
     transcript, count = bridge.debate_transcript("s1")
@@ -566,7 +594,6 @@ def test_debate_log_caps_at_twelve_keeping_newest(monkeypatch):
 
 
 def test_debate_log_is_per_session(monkeypatch):
-    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
     bridge.log_debate_message("s1", "stock-agent", "a")
     bridge.log_debate_message("s2", "stock-agent", "b")
     assert bridge.last_from_speaker("s1", "stock-agent") == "a"
@@ -574,7 +601,6 @@ def test_debate_log_is_per_session(monkeypatch):
 
 
 def test_last_from_speaker_finds_most_recent_and_skips_others(monkeypatch):
-    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
     bridge.log_debate_message("s1", "stock-agent", "first objection")
     bridge.log_debate_message("s1", "monet", "my answer")
     bridge.log_debate_message("s1", "stock-agent", "second objection")
@@ -583,14 +609,12 @@ def test_last_from_speaker_finds_most_recent_and_skips_others(monkeypatch):
 
 
 def test_last_from_speaker_returns_none_when_absent(monkeypatch):
-    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
     bridge.log_debate_message("s1", "human", "hi")
     assert bridge.last_from_speaker("s1", "stock-agent") is None
     assert bridge.last_from_speaker("unknown-session", "stock-agent") is None
 
 
 def test_clear_debate_log_removes_only_that_session(monkeypatch):
-    monkeypatch.setattr(bridge, "_DEBATE_LOG", {})
     bridge.log_debate_message("s1", "monet", "a")
     bridge.log_debate_message("s2", "monet", "b")
     bridge.clear_debate_log("s1")
@@ -707,3 +731,267 @@ def test_format_brief_truncates_an_overlong_dissent():
     assert "…" in text
     quoted = text.split("its own words\n")[1].split("\n")[0]
     assert len(quoted) <= bridge.DISSENT_CAP + 3  # two quote marks + ellipsis
+
+
+# ---- brief writer (LLM call) ----
+
+
+def _fake_anthropic(monkeypatch, reply_text, captured=None, delay=0):
+    class FakeBlock:
+        type = "text"
+        text = reply_text
+
+    class FakeMessages:
+        async def create(self, **kwargs):
+            if captured is not None:
+                captured["content"] = kwargs["messages"][0]["content"]
+            if delay:
+                await asyncio.sleep(delay)
+            class R:
+                content = [FakeBlock()]
+            return R()
+
+    class FakeClient:
+        messages = FakeMessages()
+
+    class FakeAnthropicModule:
+        def AsyncAnthropic(self):
+            return FakeClient()
+
+    monkeypatch.setattr(bridge, "anthropic", FakeAnthropicModule())
+
+
+def test_write_brief_renders_a_brief_from_model_json(monkeypatch):
+    bridge.log_debate_message("s1", "human", "debate: is the 15% cap still right?")
+    bridge.log_debate_message("s1", "stock-agent", "Concentration risk is not vol risk.")
+    _fake_anthropic(monkeypatch, GOOD_BRIEF_JSON)
+
+    brief = asyncio.run(write_brief("s1", "Concentration risk is not vol risk."))
+    assert brief.startswith("DEBATE — is the 15% cap still right?")
+    assert '"Concentration risk is not vol risk."' in brief
+    assert brief.endswith("brief v1")
+    assert "2 messages" in brief
+
+
+def test_write_brief_sends_the_transcript_to_the_model(monkeypatch):
+    bridge.log_debate_message("s1", "stock-agent", "momentum is intact")
+    captured = {}
+    _fake_anthropic(monkeypatch, GOOD_BRIEF_JSON, captured=captured)
+
+    asyncio.run(write_brief("s1", "momentum is intact"))
+    assert "stock-agent: momentum is intact" in captured["content"]
+
+
+def test_write_brief_returns_none_on_unusable_model_output(monkeypatch):
+    bridge.log_debate_message("s1", "stock-agent", "objection")
+    _fake_anthropic(monkeypatch, "I'm afraid I can't do that.")
+    assert asyncio.run(write_brief("s1", "objection")) is None
+
+
+def test_write_brief_returns_none_when_the_model_errors(monkeypatch):
+    bridge.log_debate_message("s1", "stock-agent", "objection")
+
+    class BrokenAnthropicModule:
+        def AsyncAnthropic(self):
+            raise RuntimeError("no api available")
+
+    monkeypatch.setattr(bridge, "anthropic", BrokenAnthropicModule())
+    assert asyncio.run(write_brief("s1", "objection")) is None
+
+
+def test_write_brief_respects_its_own_timeout(monkeypatch):
+    monkeypatch.setattr(bridge, "BRIEF_TIMEOUT_S", 0.01)
+    bridge.log_debate_message("s1", "stock-agent", "objection")
+    _fake_anthropic(monkeypatch, GOOD_BRIEF_JSON, delay=0.1)
+    assert asyncio.run(write_brief("s1", "objection")) is None
+
+
+# ---- /handle wiring ----
+
+
+def _stub_brief(monkeypatch, returned="BRIEF TEXT\n\nbrief v1", calls=None):
+    async def fake_write_brief(session_id, dissent):
+        if calls is not None:
+            calls.append((session_id, dissent))
+        return returned
+
+    monkeypatch.setattr(bridge, "write_brief", fake_write_brief)
+
+
+def test_ending_reply_after_a_real_debate_returns_a_brief(client, monkeypatch):
+    # stock-agent's inbound message IS its last word — that's what production
+    # logs as the dissent; nothing needs to be pre-seeded.
+    stub_pipeline(monkeypatch, "We're settled — posting for the humans.")
+    calls = []
+    _stub_brief(monkeypatch, calls=calls)
+
+    async def end_judge(incoming, reply):
+        return False  # END — no mention prepended, debate over
+
+    monkeypatch.setattr(bridge, "judge_should_route", end_judge)
+    response = client.post(
+        "/handle",
+        json=agent_body(text="momentum is intact"),
+        headers={"X-API-Key": API_KEY},
+    )
+    body = response.json()
+    assert body["text"] == "BRIEF TEXT\n\nbrief v1"
+    assert body["notify_operator"] is True
+    assert calls == [("tg:-1001234", "momentum is intact")]
+
+
+def test_brief_quotes_the_most_recent_dissent_when_stock_has_spoken_twice(
+    client, monkeypatch
+):
+    bridge.log_debate_message("tg:-1001234", "stock-agent", "first objection")
+    stub_pipeline(monkeypatch, "We're settled — posting for the humans.")
+    calls = []
+    _stub_brief(monkeypatch, calls=calls)
+
+    async def end_judge(incoming, reply):
+        return False
+
+    monkeypatch.setattr(bridge, "judge_should_route", end_judge)
+    response = client.post(
+        "/handle",
+        json=agent_body(text="second and final objection"),
+        headers={"X-API-Key": API_KEY},
+    )
+    assert response.json()["notify_operator"] is True
+    assert calls == [("tg:-1001234", "second and final objection")]
+
+
+def test_continuing_reply_is_not_briefed(client, monkeypatch):
+    bridge.log_debate_message("tg:-1001234", "stock-agent", "momentum is intact")
+    stub_pipeline(monkeypatch, f"{bridge.STOCK_HANDLE} what about earnings?")
+
+    async def no_brief(session_id, dissent):
+        raise AssertionError("a continuing reply must not be briefed")
+
+    monkeypatch.setattr(bridge, "write_brief", no_brief)
+    response = client.post("/handle", json=agent_body(), headers={"X-API-Key": API_KEY})
+    assert "notify_operator" not in response.json()
+
+
+def test_no_brief_without_a_logged_dissent(client, monkeypatch):
+    # A human seeds a debate that never reaches stock-agent: deliberating is
+    # True (the trigger matched) but no agent message was ever logged, so
+    # last_from_speaker finds nothing and no brief should fire.
+    stub_pipeline(monkeypatch, "Here's my answer.")
+
+    async def no_brief(session_id, dissent):
+        raise AssertionError("no dissent logged, so no brief")
+
+    monkeypatch.setattr(bridge, "write_brief", no_brief)
+
+    body = make_body(
+        chat={"kind": "group", "title": "trading floor"},
+        text="debate: is the 15% cap still right?",
+    )
+    response = client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    assert response.json()["text"] == "Here's my answer."
+    assert "notify_operator" not in response.json()
+
+
+def test_brief_failure_falls_back_to_the_plain_reply(client, monkeypatch):
+    bridge.log_debate_message("tg:-1001234", "stock-agent", "momentum is intact")
+    stub_pipeline(monkeypatch, "Settled.")
+    _stub_brief(monkeypatch, returned=None)
+
+    async def end_judge(incoming, reply):
+        return False
+
+    monkeypatch.setattr(bridge, "judge_should_route", end_judge)
+    response = client.post("/handle", json=agent_body(), headers={"X-API-Key": API_KEY})
+    assert response.json()["text"] == "Settled."
+    assert "notify_operator" not in response.json()
+
+
+def test_incoming_agent_text_is_logged_unwrapped(client, monkeypatch):
+    # The log feeds the verbatim dissent quote, so it must hold the raw text —
+    # never the FROM_AGENT_HEADER/FOOTER-wrapped version sent to the model.
+    stub_pipeline(monkeypatch, f"{bridge.STOCK_HANDLE} go on")
+    client.post(
+        "/handle",
+        json=agent_body(text="momentum is intact"),
+        headers={"X-API-Key": API_KEY},
+    )
+    logged = bridge.last_from_speaker("tg:-1001234", "stock-agent")
+    assert logged == "momentum is intact"
+    assert "Reply routing" not in logged
+
+
+def test_dm_messages_are_not_logged(client, monkeypatch):
+    stub_pipeline(monkeypatch, "dm answer")
+    client.post("/handle", json=make_body(), headers={"X-API-Key": API_KEY})
+    assert bridge.debate_transcript("tg:-1001234") == ("", 0)
+
+
+def test_brief_clears_the_debate_log(client, monkeypatch):
+    stub_pipeline(monkeypatch, "We're settled — posting for the humans.")
+    _stub_brief(monkeypatch)
+
+    async def end_judge(incoming, reply):
+        return False
+
+    monkeypatch.setattr(bridge, "judge_should_route", end_judge)
+    client.post(
+        "/handle",
+        json=agent_body(text="momentum is intact"),
+        headers={"X-API-Key": API_KEY},
+    )
+    assert bridge.debate_transcript("tg:-1001234") == ("", 0)
+
+
+# ── Human message resets the debate log (stale-dissent guard) ────────────────
+
+
+def test_stale_dissent_does_not_survive_a_human_message(client, monkeypatch):
+    # Debate A ended without clearing on this agent's side (the OTHER agent
+    # emitted the brief for it — clear_debate_log only runs for whichever
+    # side ends the exchange). A human then starts a brand-new debate that
+    # never reaches stock-agent; the leftover entry must not resurface as its
+    # dissent.
+    bridge.log_debate_message("tg:-1001234", "stock-agent", "momentum is intact")
+    stub_pipeline(monkeypatch, "Here's my answer.")
+
+    async def no_brief(session_id, dissent):
+        raise AssertionError("a stale dissent from a previous debate must not be briefed")
+
+    monkeypatch.setattr(bridge, "write_brief", no_brief)
+
+    body = make_body(
+        chat={"kind": "group", "title": "trading floor"},
+        text="debate: should we trim NVDA?",
+    )
+    response = client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    assert response.json()["text"] == "Here's my answer."
+    assert "notify_operator" not in response.json()
+
+
+def test_agent_debate_still_briefs_correctly_after_a_human_seed(client, monkeypatch):
+    # Proves the human-message clear doesn't break the live path: a human
+    # seeds a debate (handle present, no brief yet), then stock-agent's reply
+    # supplies the real dissent, and the brief fires normally.
+    stub_pipeline(monkeypatch, f"{bridge.STOCK_HANDLE} what's the momentum read?")
+    seed_body = make_body(
+        chat={"kind": "group", "title": "trading floor"},
+        text="debate: should we trim NVDA?",
+    )
+    client.post("/handle", json=seed_body, headers={"X-API-Key": API_KEY})
+
+    stub_pipeline(monkeypatch, "We're settled — posting for the humans.")
+    calls = []
+    _stub_brief(monkeypatch, calls=calls)
+
+    async def end_judge(incoming, reply):
+        return False
+
+    monkeypatch.setattr(bridge, "judge_should_route", end_judge)
+    response = client.post(
+        "/handle",
+        json=agent_body(text="momentum is intact"),
+        headers={"X-API-Key": API_KEY},
+    )
+    assert response.json()["notify_operator"] is True
+    assert calls == [("tg:-1001234", "momentum is intact")]

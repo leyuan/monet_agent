@@ -42,6 +42,29 @@ OTHER_AGENT_NAME = "stock-agent"
 DEBATE_LOG_CAP = 12
 DISSENT_CAP = 300
 
+# A brief is several hundred output tokens, so it does not share the judge's
+# one-word-verdict timeout.
+BRIEF_TIMEOUT_S = 20
+BRIEF_MAX_TOKENS = 700
+
+BRIEF_PROMPT = (
+    "Two AI agents just finished a deliberation in a Telegram group. The human "
+    "did not watch it. Write their brief.\n\n"
+    "Transcript (oldest first):\n\n{transcript}\n\n"
+    "Return ONLY a JSON object — no prose, no code fence:\n"
+    '{{"question": "<the question they debated, one line>", '
+    '"result": "<what they concluded, one sentence>", '
+    '"why": ["<reason, citing the number or source it rests on>"], '
+    '"confidence": "low" | "medium" | "high", '
+    '"approval": "<the concrete change the human must approve, or null>"}}\n\n'
+    "Rules:\n"
+    "- 2 or 3 entries in \"why\". Each is a reason the conclusion is right, not a "
+    "summary of who said what.\n"
+    "- Set \"approval\" ONLY if the deliberation converged on a specific change to "
+    "something the human owns (a setting, a holding, a rule). Otherwise null.\n"
+    "- Do NOT write the dissenting argument. It is added verbatim afterwards.\n"
+)
+
 # Fixed namespace so a given session_id always maps to the same thread UUID.
 _THREAD_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "monet-agent/telegram-bridge")
 
@@ -299,6 +322,40 @@ async def check_contract_compliance(reply: str) -> None:
         pass  # log-only path must never break the reply
 
 
+async def write_brief(session_id: str, dissent: str) -> str | None:
+    """One LLM call → the human's brief. None means 'post the plain reply'.
+
+    The model returns JSON only; the text is rendered here, and the dissent is
+    substituted as a literal copy of the other agent's last message. A brief is
+    a nicety — every failure path returns None rather than risking the reply.
+    """
+    try:
+        transcript, message_count = debate_transcript(session_id)
+        client = anthropic.AsyncAnthropic()
+        response = await asyncio.wait_for(
+            client.messages.create(
+                model=JUDGE_MODEL,
+                max_tokens=BRIEF_MAX_TOKENS,
+                messages=[{
+                    "role": "user",
+                    "content": BRIEF_PROMPT.format(transcript=transcript),
+                }],
+            ),
+            timeout=BRIEF_TIMEOUT_S,
+        )
+        raw = "".join(
+            block.text for block in response.content if block.type == "text"
+        )
+    except Exception:
+        logger.warning("brief writer failed; posting the plain reply")
+        return None
+    data = parse_brief_json(raw)
+    if data is None:
+        logger.warning("brief writer returned unusable JSON; posting the plain reply")
+        return None
+    return format_brief(data, message_count, dissent)
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -328,6 +385,22 @@ async def handle(request: Request):
     from_agent = (
         in_group and payload.sender is not None and payload.sender.kind == "agent"
     )
+    if in_group and not from_agent:
+        # A human turn starts a new deliberation context, so no dissent from a
+        # previous debate can survive into a new one — otherwise a stale
+        # entry left by a debate the OTHER agent ended (clear_debate_log only
+        # runs for whichever side emits the brief) could resurface as a
+        # fabricated-looking attribution on an unrelated question. Mirrors
+        # existing precedent: the bridge's hop counters already reset on a
+        # human message.
+        clear_debate_log(payload.session_id)
+    if in_group:
+        log_debate_message(
+            payload.session_id,
+            OTHER_AGENT_NAME if from_agent else "human",
+            payload.text,
+        )
+
     text = payload.text
     deliberating = from_agent
     if from_agent:
@@ -352,8 +425,23 @@ async def handle(request: Request):
         if carried or await judge_should_route(payload.text, reply):
             reply = f"{STOCK_HANDLE}\n\n{reply}"
 
+    if in_group:
+        log_debate_message(payload.session_id, SELF_NAME, reply)
+
     if deliberating:
         await check_contract_compliance(reply)
+
+    # Termination brief: this reply ends the exchange (no handle survived the
+    # routing block above, so it is meant for the humans) and a real dissent
+    # exists to quote. Must run AFTER the routing block, which prepends the
+    # handle when it decides to keep the debate going.
+    if deliberating and STOCK_HANDLE not in reply:
+        dissent = last_from_speaker(payload.session_id, OTHER_AGENT_NAME)
+        if dissent:
+            brief = await write_brief(payload.session_id, dissent)
+            if brief:
+                clear_debate_log(payload.session_id)
+                return {"text": brief, "done": True, "notify_operator": True}
 
     return {"text": reply, "done": True}
 
