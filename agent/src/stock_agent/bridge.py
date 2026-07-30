@@ -42,6 +42,19 @@ OTHER_AGENT_NAME = "stock-agent"
 DEBATE_LOG_CAP = 12
 DISSENT_CAP = 300
 
+# A model-authored field matching one of these reads as a quoted-dissent
+# attribution, so parse_brief_json rejects the whole payload. Regexes, matched
+# case-insensitively. No model may author text presenting itself as the other
+# agent's own words: the dissent guarantee must never depend on model
+# compliance. The two markers are bounded differently on purpose: "dissent"
+# needs \b so legitimate summary prose ("its dissenting view rests on the
+# 10-K") keeps its brief — a brief that silently vanishes is indistinguishable
+# from a broken feature — while "its own words" needs no bound, being the
+# forgery-defining phrase of the genuine header and near-absent from ordinary
+# prose. A rejection costs one summary — the agent's plain reply posts instead —
+# while rendering the field would cost a false attribution.
+DISSENT_FORGERY_MARKERS = (r"\bdissent\b", r"its own words")
+
 # A brief is several hundred output tokens, so it does not share the judge's
 # one-word-verdict timeout.
 BRIEF_TIMEOUT_S = 20
@@ -434,14 +447,24 @@ async def handle(request: Request):
     # Termination brief: this reply ends the exchange (no handle survived the
     # routing block above, so it is meant for the humans) and a real dissent
     # exists to quote. Must run AFTER the routing block, which prepends the
-    # handle when it decides to keep the debate going.
-    if deliberating and STOCK_HANDLE not in reply:
+    # handle when it decides to keep the debate going. The handle test is
+    # case-insensitive to match the bridge's mention gate — a case-mismatched
+    # handle the bridge still delivers must not be classified as terminal, or
+    # the human is told the debate concluded while it carries on.
+    if deliberating and STOCK_HANDLE.lower() not in reply.lower():
         dissent = last_from_speaker(payload.session_id, OTHER_AGENT_NAME)
         if dissent:
             brief = await write_brief(payload.session_id, dissent)
             if brief:
                 clear_debate_log(payload.session_id)
                 return {"text": brief, "done": True, "notify_operator": True}
+        else:
+            # Logged so "no brief" is distinguishable from a bug. Session id
+            # only — this module never logs message contents.
+            logger.info(
+                "termination brief skipped: no dissent logged for session %s",
+                payload.session_id,
+            )
 
     return {"text": reply, "done": True}
 
@@ -475,6 +498,25 @@ def clear_debate_log(session_id: str) -> None:
     _DEBATE_LOG.pop(session_id, None)
 
 
+def _one_line(value: str) -> str:
+    """Collapse whitespace so a model-authored field cannot forge its own
+    section. Without this, a newline plus a DISSENT header inside `result`
+    renders a fabricated dissent block above the genuine one — handing the
+    dissent guarantee back to model compliance, which it must never depend on.
+    """
+    return " ".join(value.split())
+
+
+def _no_mentions(text: str) -> str:
+    """Strip every '@' off any handle so a posted brief cannot pass the bridge's
+    mention gate and restart the deliberation it is reporting on. The name
+    survives, only the mention markers go. The '+' is load-bearing: against
+    "@@handle" a single-'@' pattern matches from the second one and leaves the
+    first behind — a live mention the gate's substring test still delivers.
+    """
+    return re.sub(r"@+(\w+)", r"\1", text)
+
+
 def parse_brief_json(raw: str) -> dict | None:
     """Validate the brief-writer's JSON. None means 'unusable — post the reply'."""
     try:
@@ -497,37 +539,56 @@ def parse_brief_json(raw: str) -> dict | None:
     approval = data.get("approval")
     if approval is not None and not isinstance(approval, str):
         return None
+    fields = [question, result, *why] + ([approval] if isinstance(approval, str) else [])
+    for marker in DISSENT_FORGERY_MARKERS:
+        if any(re.search(marker, f, re.IGNORECASE) for f in fields):
+            # Distinct from the caller's generic "unusable JSON" warning so the
+            # false-positive rate of these markers is measurable. The marker
+            # only — never the field contents (this module logs no chat text).
+            logger.warning(
+                "brief dropped: a model field matched dissent-attribution "
+                "marker %s",
+                marker,
+            )
+            return None
     return {
-        "question": question.strip(),
-        "result": result.strip(),
-        "why": [w.strip() for w in why],
+        "question": _one_line(question),
+        "result": _one_line(result),
+        "why": [_one_line(w) for w in why],
         "confidence": data["confidence"],
-        "approval": approval.strip() if isinstance(approval, str) and approval.strip() else None,
+        "approval": _one_line(approval) if isinstance(approval, str) and approval.strip() else None,
     }
 
 
 def format_brief(data: dict, message_count: int, dissent: str) -> str:
-    """Render the brief. The dissent is a literal copy — never model-rewritten."""
-    quote = " ".join(dissent.split())
+    """Render the brief. The dissent is a literal copy — never model-rewritten.
+
+    Collapsing whitespace and dropping the '@' from handles are the ONLY
+    alterations sanctioned on the otherwise-verbatim dissent: the "agent names
+    appear without @" rule exists because an @handle in a posted brief passes
+    the bridge's mention gate and restarts the deliberation being reported on.
+    Every model-authored field gets the same treatment, for the same reason.
+    """
+    quote = _no_mentions(_one_line(dissent))
     if len(quote) > DISSENT_CAP:
         quote = quote[:DISSENT_CAP].rstrip() + "…"
     lines = [
-        f"DEBATE — {data['question']}",
+        f"DEBATE — {_no_mentions(data['question'])}",
         f"{SELF_NAME} vs {OTHER_AGENT_NAME} · {message_count} messages"
         f" · confidence: {data['confidence']}",
         "",
         "RESULT",
-        data["result"],
+        _no_mentions(data["result"]),
         "",
         "WHY",
     ]
-    lines += [f"{i}. {reason}" for i, reason in enumerate(data["why"], 1)]
+    lines += [f"{i}. {_no_mentions(reason)}" for i, reason in enumerate(data["why"], 1)]
     lines += ["", f"DISSENT — {OTHER_AGENT_NAME}, its own words", f'"{quote}"']
     if data["approval"]:
         lines += [
             "",
             "── NEEDS YOUR APPROVAL ──",
-            f"Change: {data['approval']}",
+            f"Change: {_no_mentions(data['approval'])}",
             "Reply approve / no / or say what to change.",
             "Nothing happens until you do.",
         ]
