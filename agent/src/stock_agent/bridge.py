@@ -471,7 +471,17 @@ async def handle(request: Request):
         else:
             # Logged so "no brief" is distinguishable from a bug. Session id
             # only — this module never logs message contents.
-            logger.info(
+            #
+            # WARNING, not INFO, on purpose — do not demote this. The condition
+            # is normal and expected, not an error, but the sibling agent ships
+            # no logging config (no basicConfig/dictConfig anywhere), so its root
+            # logger sits at WARNING and every app-level INFO record is dropped:
+            # verified live, `grep -c 'termination brief skipped' uvicorn.log`
+            # returned 0 after this branch had run. A line that vanishes exactly
+            # when someone asks "why did no brief appear?" fails the one job it
+            # has, and both agents must report this event identically. The
+            # module's other brief-failure lines are WARNING too.
+            logger.warning(
                 "termination brief skipped: no dissent logged for session %s",
                 payload.session_id,
             )

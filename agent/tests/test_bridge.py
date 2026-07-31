@@ -1046,10 +1046,17 @@ def test_skipping_the_brief_for_lack_of_a_dissent_is_logged(client, monkeypatch,
         chat={"kind": "group", "title": "trading floor"},
         text="debate: is the 15% cap still right?",
     )
-    with caplog.at_level("INFO", logger="stock_agent.bridge"):
+    # Capturing at WARNING is what pins the level: the sibling deployment ships
+    # no logging config, so an INFO record would be dropped in production — and
+    # here it would be filtered out before caplog saw it, failing these asserts.
+    with caplog.at_level("WARNING", logger="stock_agent.bridge"):
         client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
-    assert "no dissent logged for session" in caplog.text
-    assert "tg:-1001234" in caplog.text
+    skipped = [
+        r for r in caplog.records if "no dissent logged for session" in r.getMessage()
+    ]
+    assert len(skipped) == 1
+    assert skipped[0].levelname == "WARNING"
+    assert "tg:-1001234" in skipped[0].getMessage()
     assert "is the 15% cap still right?" not in caplog.text
 
 
