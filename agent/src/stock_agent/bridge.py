@@ -42,6 +42,16 @@ OTHER_AGENT_NAME = "stock-agent"
 DEBATE_LOG_CAP = 12
 DISSENT_CAP = 300
 
+# Handles that can LEAD a logged dissent, where they are addressing metadata
+# rather than argument text. The sender's routing layer prepends the RECIPIENT's
+# handle — this agent's own — and the bridge strips only ONE copy of its own
+# mention (agent-bridge/bridge/core.py), so a duplicate (e.g. a mixed-case one
+# the sender's case-sensitive check did not notice) survives at the head of the
+# text this agent logs. Live-observed 2026-07-30. Both handles are listed
+# because either at position 0 is metadata, never part of an argument; the
+# module's own handle is the one that actually shows up there.
+DISSENT_LEADING_HANDLES = ("@monet_test_test_bot", STOCK_HANDLE)
+
 # A model-authored field matching one of these reads as a quoted-dissent
 # attribution, so parse_brief_json rejects the whole payload. Regexes, matched
 # case-insensitively. No model may author text presenting itself as the other
@@ -563,13 +573,22 @@ def parse_brief_json(raw: str) -> dict | None:
 def format_brief(data: dict, message_count: int, dissent: str) -> str:
     """Render the brief. The dissent is a literal copy — never model-rewritten.
 
-    Collapsing whitespace and dropping the '@' from handles are the ONLY
-    alterations sanctioned on the otherwise-verbatim dissent: the "agent names
-    appear without @" rule exists because an @handle in a posted brief passes
-    the bridge's mention gate and restarts the deliberation being reported on.
-    Every model-authored field gets the same treatment, for the same reason.
+    Collapsing whitespace, dropping the '@' from handles, and dropping a handle
+    that LEADS the dissent are the only alterations sanctioned on the otherwise-
+    verbatim quote. The "agent names appear without @" rule exists because an
+    @handle in a posted brief passes the bridge's mention gate and restarts the
+    deliberation being reported on; every model-authored field gets that same
+    treatment. A leading handle goes because it is addressing metadata the
+    sender's routing layer prepended, not part of its argument — removing it
+    makes the quote more faithful to "its own words", not less.
     """
-    quote = _no_mentions(_one_line(dissent))
+    heads = "|".join(re.escape(h.lstrip("@")) for h in DISSENT_LEADING_HANDLES)
+    # One leading token, and only a real handle ('@' required): a handle
+    # mid-sentence is something the agent actually said and survives, keeping
+    # just the bare name via _no_mentions as before.
+    quote = _no_mentions(
+        re.sub(rf"^@+(?:{heads}),?\s*", "", _one_line(dissent), count=1, flags=re.IGNORECASE)
+    )
     if len(quote) > DISSENT_CAP:
         quote = quote[:DISSENT_CAP].rstrip() + "…"
     lines = [

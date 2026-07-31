@@ -826,18 +826,45 @@ def test_format_brief_strips_mentions_from_model_authored_fields():
     assert "1. evo_stock_agent_bot confirmed cash covers it." in text
 
 
-def test_format_brief_strips_the_mention_a_dissent_opens_with():
-    # Production shape: stock-agent's routing block prepends monet's handle to
-    # its own outbound message, so the dissent this agent logs starts with it.
+def test_format_brief_drops_a_handle_that_leads_the_dissent():
+    # Live-observed 2026-07-30: the quote — the brief's single most important
+    # line — opened with a bare bot username. The sender's routing layer
+    # prepends the recipient's handle and the bridge strips only one copy of its
+    # own mention, so a duplicate survives at the head. That prefix is
+    # addressing metadata, not argument: dropping it makes the quote MORE
+    # faithful to "its own words". Stripping the '@' alone left garbage there.
+    data = bridge.parse_brief_json(_brief_json())
+    argument = "concentration risk is not volatility risk."
+    for lead in (
+        "@monet_test_test_bot\n\n",   # this agent's own handle — the live case
+        "@evo_stock_agent_bot\n\n",   # the other agent's, for symmetry
+        "@monet_test_test_bot, ",     # models sometimes write a comma
+        "@Monet_Test_Test_Bot ",      # mixed case
+        "@@monet_test_test_bot ",     # doubled '@'
+    ):
+        text = bridge.format_brief(data, 5, lead + argument)
+        assert f'"{argument}"' in text.splitlines(), lead
+        assert "@" not in text, lead
+        assert "monet_test_test_bot" not in text, lead
+        assert "evo_stock_agent_bot" not in text, lead
+
+
+def test_a_handle_inside_the_dissent_survives_as_the_bare_name():
+    # Over-strip guard: only the HEAD is metadata. A handle mid-sentence is
+    # something the agent actually said, so it stays — minus its '@' — and a
+    # leading word that merely looks like a name is not a handle at all.
     data = bridge.parse_brief_json(_brief_json())
     text = bridge.format_brief(
-        data, 5, "@monet_test_test_bot concentration risk is not vol risk."
+        data, 5, "concentration risk, as @evo_stock_agent_bot put it, is not vol risk."
     )
-    assert '"monet_test_test_bot concentration risk is not vol risk."' in text
+    assert '"concentration risk, as evo_stock_agent_bot put it, is not vol risk."' in text
     assert "@" not in text
 
+    text = bridge.format_brief(data, 5, "monet_test_test_bot is wrong about vol.")
+    assert '"monet_test_test_bot is wrong about vol."' in text
 
-def test_format_brief_strips_a_doubled_at_sign():
+
+def test_format_brief_strips_a_doubled_at_sign_in_a_model_field():
     # "@@handle": the first '@' is not part of a single-'@' match and the second
     # is consumed by the group, so one '@' used to survive — and the bridge's
     # mention gate is a plain case-insensitive substring test, so it delivered
@@ -846,9 +873,8 @@ def test_format_brief_strips_a_doubled_at_sign():
     data = bridge.parse_brief_json(
         _brief_json(why=[f"@@{bridge.STOCK_HANDLE.lstrip('@')} agreed."])
     )
-    text = bridge.format_brief(data, 5, "@@monet_test_test_bot the cap is fine.")
+    text = bridge.format_brief(data, 5, "no objection")
     assert "@" not in text
-    assert '"monet_test_test_bot the cap is fine."' in text
     assert "1. evo_stock_agent_bot agreed." in text
 
 
