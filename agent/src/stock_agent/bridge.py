@@ -38,6 +38,14 @@ ASSISTANT_ID = "monet_agent"
 JUDGE_MODEL = "claude-opus-4-8"
 # Bound on the awaited judge call so a hung judge can't stall the reply path.
 CONTRACT_JUDGE_TIMEOUT_S = 10
+# Bound on the awaited artifact-writing call so a hung provider can't stall
+# the reply path; on timeout the bridge falls back to the plain reply.
+ARTIFACT_TIMEOUT_S = 30
+# Bound on the room transcript rendered into an artifact-mode prompt: a long
+# exchange (or a bridge bug) must not go into the prompt unbounded. Truncated
+# oldest-first — the newest messages matter most for a closing summary.
+MAX_TRANSCRIPT_MESSAGES = 40
+MAX_TRANSCRIPT_CHARS = 20_000
 
 # Fixed namespace so a given session_id always maps to the same thread UUID.
 _THREAD_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "monet-agent/telegram-bridge")
@@ -176,9 +184,22 @@ async def check_contract_compliance(reply: str) -> None:
         pass  # log-only path must never break the reply
 
 
-def _format(transcript: list[dict]) -> str:
-    """Render the bridge-supplied room transcript for an artifact-mode prompt."""
-    return "\n\n".join(f"{m['speaker']}: {m['text']}" for m in transcript)
+def _format(transcript: list[dict] | None) -> str:
+    """Render the bridge-supplied room transcript for an artifact-mode prompt.
+
+    Bounded to MAX_TRANSCRIPT_MESSAGES / MAX_TRANSCRIPT_CHARS, trimming
+    oldest-first — the newest messages matter most for a closing summary.
+    A missing or empty transcript renders as an empty string rather than
+    raising.
+    """
+    if not transcript:
+        return ""
+    kept = list(transcript[-MAX_TRANSCRIPT_MESSAGES:])
+    text = "\n\n".join(f"{m['speaker']}: {m['text']}" for m in kept)
+    while len(text) > MAX_TRANSCRIPT_CHARS and len(kept) > 1:
+        kept.pop(0)
+        text = "\n\n".join(f"{m['speaker']}: {m['text']}" for m in kept)
+    return text
 
 
 @app.get("/health")
@@ -207,10 +228,32 @@ async def handle(request: Request):
         return JSONResponse({"detail": "Request body is not valid JSON"}, status_code=422)
 
     if payload.mode == "artifact":
-        reply, _ = await run_chat_pipeline(
-            payload.session_id,
-            f"{payload.directive}\n\nTranscript:\n{_format(payload.transcript)}",
-        )
+        # Per contract the bridge always sends both; a caller that doesn't is
+        # malformed, not a case worth guessing at — reject rather than 500
+        # (the None/None f-string would silently prompt the model with
+        # "None\n\nTranscript:\n").
+        if payload.transcript is None or payload.directive is None:
+            return JSONResponse(
+                {"detail": "mode=artifact requires transcript and directive"},
+                status_code=422,
+            )
+        try:
+            reply, _ = await asyncio.wait_for(
+                run_chat_pipeline(
+                    payload.session_id,
+                    f"{payload.directive}\n\nTranscript:\n{_format(payload.transcript)}",
+                ),
+                timeout=ARTIFACT_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "artifact call timed out after %ss; returning plain reply",
+                ARTIFACT_TIMEOUT_S,
+            )
+            return {
+                "text": f"[artifact generation timed out after {ARTIFACT_TIMEOUT_S}s]",
+                "done": True,
+            }
         return {"text": reply, "done": True}
 
     text = payload.text

@@ -200,6 +200,74 @@ def test_artifact_mode_skips_contract_check(client, monkeypatch, stub_contract_c
     assert stub_contract_check == []
 
 
+def test_artifact_mode_missing_transcript_returns_422(client, monkeypatch):
+    stub_pipeline(monkeypatch, "should not be called")
+
+    body = make_body(mode="artifact", directive="Write the brief.")
+    response = client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    assert response.status_code == 422
+
+
+def test_artifact_mode_missing_directive_returns_422(client, monkeypatch):
+    stub_pipeline(monkeypatch, "should not be called")
+
+    body = make_body(mode="artifact", transcript=[{"speaker": "monet", "text": "hi"}])
+    response = client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    assert response.status_code == 422
+
+
+def test_artifact_mode_respects_artifact_timeout(client, monkeypatch):
+    monkeypatch.setattr(bridge, "ARTIFACT_TIMEOUT_S", 0.01)
+
+    async def slow_pipeline(session_id, text):
+        await asyncio.sleep(0.1)
+        return "too slow", []
+
+    monkeypatch.setattr(bridge, "run_chat_pipeline", slow_pipeline)
+
+    body = make_body(mode="artifact", directive="Write the brief.", transcript=[])
+    response = client.post("/handle", json=body, headers={"X-API-Key": API_KEY})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["done"] is True
+    assert "timed out" in data["text"]
+
+
+# ── Transcript capping ───────────────────────────────────────────────────────
+
+
+def test_format_handles_none_transcript():
+    assert bridge._format(None) == ""
+
+
+def test_format_handles_empty_transcript():
+    assert bridge._format([]) == ""
+
+
+def test_format_truncates_to_message_cap_keeping_newest():
+    transcript = [
+        {"speaker": "monet", "text": f"message {i}"}
+        for i in range(bridge.MAX_TRANSCRIPT_MESSAGES + 10)
+    ]
+    rendered = bridge._format(transcript)
+    # Oldest 10 dropped; newest entry (the last one built) survives.
+    assert "message 0" not in rendered
+    assert "message 9" not in rendered
+    assert f"message {bridge.MAX_TRANSCRIPT_MESSAGES + 9}" in rendered
+    assert rendered.count("monet:") == bridge.MAX_TRANSCRIPT_MESSAGES
+
+
+def test_format_truncates_to_char_cap_keeping_newest():
+    transcript = [
+        {"speaker": "monet", "text": "x" * 1000}
+        for _ in range(bridge.MAX_TRANSCRIPT_MESSAGES)
+    ]
+    transcript[-1] = {"speaker": "monet", "text": "THE NEWEST MESSAGE"}
+    rendered = bridge._format(transcript)
+    assert len(rendered) <= bridge.MAX_TRANSCRIPT_CHARS
+    assert "THE NEWEST MESSAGE" in rendered
+
+
 # ── Session / reply plumbing ────────────────────────────────────────────────
 
 
