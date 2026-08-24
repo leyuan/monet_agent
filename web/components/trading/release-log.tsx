@@ -11,6 +11,18 @@ interface ReleaseEntry {
 
 const RELEASES: ReleaseEntry[] = [
   {
+    version: "v1.16",
+    date: "Aug 21",
+    title: "Conviction book paused to cut running cost",
+    items: [
+      "The Conviction loop (weekdays, 11am ET) and the daily AI Super-Cycle refresh are both paused. That removes 12 agent runs a week, the two most search-heavy ones on the schedule",
+      "Quant Core is untouched. Both factor loops, the EOD reflection, the Saturday ranking, the Sunday weekly review and the price alert check all run on their normal schedule",
+      "Conviction's three open positions (MU, SNDK, WDC) stay open and are protected by the stop and take-profit orders already resting at the broker. Nothing is being actively managed while the loop is off",
+      "The AI Super-Cycle chart keeps every datapoint it has but stops adding new ones until the refresh resumes",
+      "Resuming is a one-line change in the cron config, no code rewrite needed",
+    ],
+  },
+  {
     version: "v1.15",
     date: "Jul 10",
     title: "Super-Cycle chart: Daily / Weekly / Monthly view",
