@@ -6,6 +6,17 @@ Ongoing checklist of features/behaviors to verify after deployment. When reviewi
 
 ## Pending Verification
 
+### Conviction + AI Cycle Refresh paused (Aug 21)
+**Trigger**: Next weekday (Mon Aug 24) and the days after. `create_crons.py` ran Aug 21; live set is now 6 crons, the Conviction Loop (`0 15 * * 1-5`) and AI Cycle Refresh (`30 13 * * *`) are marked `enabled: False` and were skipped.
+- [ ] `client.crons.search()` returns exactly 6 crons; no `0 15 * * 1-5` and no `30 13 * * *` entry remains
+- [ ] Mon Aug 24: no `conviction_loop` or `ai_cycle_refresh` journal entries or LangSmith traces
+- [ ] All Quant Core runs still fire: 14:00 and 17:00 factor loops, 20:00 reflection, plus Sat 15:00 and Sun 15:00
+- [ ] Price Alert Check runs 4x (14/16/18/20 UTC), confirming the `*/15` cron that was still live before Aug 21 is gone
+- [ ] `/dashboard` and `/ai-cycle` still render with a stale-but-present Conviction book and a frozen super-cycle history (no crash on missing fresh snapshot)
+- [ ] Conviction positions unchanged unless a resting bracket leg fills; if one does, it goes unreconciled until the loop resumes, so confirm the trades table drift is understood
+- [ ] **Open risk**: WDC held stop at $523.94 vs ~$463 last price, and its paired take-profit shows `canceled`. Confirm whether that OCO is broken (stop should have fired) or a split artifact. ~6 MU and ~11 WDC shares carry no bracket at all
+- [ ] **Resume path**: flipping both `enabled` flags to True and re-running `create_crons.py` restores all 8 crons
+
 ### AI Super-Cycle chart — Daily/Weekly/Monthly granularity (Jul 10)
 **Trigger**: Web deploy; open `/ai-cycle`. **Local**: typecheck passes; week-bucketing verified (Mon week starts, chronological buckets, avg over non-null).
 - [ ] Chart shows a Daily/Weekly/Monthly toggle top-right; clicking re-aggregates the three series

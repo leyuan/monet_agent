@@ -13,6 +13,9 @@ Weekends — 1 run/day = 2/week:
 - Sun 11:00 AM ET (15:00 UTC) — Weekly Review (factor weight optimization, performance review)
 
 All times EDT (UTC-4). Adjust for EST (UTC-5) when DST ends.
+
+Paused (enabled=False, skipped on create): Conviction Loop and AI Cycle Refresh,
+paused 2026-08-21 to cut API cost. Flip both flags back to True to resume.
 """
 
 import asyncio
@@ -104,6 +107,9 @@ CRONS = [
         ),
     },
     {
+        # PAUSED 2026-08-21 to cut API cost. Only consumer left while Conviction
+        # is paused is the /ai-cycle chart. Flip to True to resume.
+        "enabled": False,
         "name": "AI Cycle Refresh (9:30 AM ET daily)",
         "schedule": "30 13 * * *",
         "message": (
@@ -118,6 +124,10 @@ CRONS = [
         ),
     },
     {
+        # PAUSED 2026-08-21 to cut API cost. Positions were left open and are
+        # covered only by existing broker-side bracket stops. Flip to True to
+        # resume, and reconcile the book on the first run back.
+        "enabled": False,
         "name": "Conviction Loop (11 AM ET, Mon-Fri)",
         "schedule": "0 15 * * 1-5",
         "message": (
@@ -163,8 +173,13 @@ async def main():
     if existing:
         print()
 
-    # Create new crons
+    # Create new crons (skipping any marked enabled=False)
     for cron_def in CRONS:
+        if not cron_def.get("enabled", True):
+            print(f"Skipped (paused): {cron_def['name']}")
+            print()
+            continue
+
         cron = await client.crons.create(
             assistant_id="autonomous_loop",
             schedule=cron_def["schedule"],
@@ -183,7 +198,9 @@ async def main():
         print(f"  Next run: {cron.get('next_run_date')}")
         print()
 
-    print(f"Done! {len(CRONS)} cron jobs configured.")
+    active = [c for c in CRONS if c.get("enabled", True)]
+    paused = len(CRONS) - len(active)
+    print(f"Done! {len(active)} cron jobs configured, {paused} paused.")
 
 
 asyncio.run(main())
